@@ -285,6 +285,23 @@ def init_db():
           created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS app_notifications(
+          id BIGSERIAL PRIMARY KEY,
+          user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          lga TEXT,
+          category TEXT NOT NULL,
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          target_url TEXT NOT NULL DEFAULT '/',
+          priority TEXT NOT NULL DEFAULT 'Normal',
+          created_at TEXT NOT NULL,
+          read_at TEXT,
+          acknowledged_at TEXT,
+          source_key TEXT UNIQUE
+        );
+        CREATE INDEX IF NOT EXISTS ix_app_notifications_user_unread
+          ON app_notifications(user_id, read_at, id DESC);
+
         CREATE TABLE IF NOT EXISTS inspections(
           id BIGSERIAL PRIMARY KEY,
           inspection_id TEXT UNIQUE NOT NULL,
@@ -608,6 +625,23 @@ def user_count():
     with db() as c:
         return c.execute("SELECT COUNT(*) FROM users").fetchone()["count"]
 
+def create_lgi_notification(c, lga, category, title, message, target_url, priority="Normal", source_key=None):
+    """Create one durable in-app alert for every active LGI assigned to an LGA."""
+    if not lga:
+        return 0
+    recipients = c.execute(
+        "SELECT id FROM users WHERE role='LGI Officer' AND active=1 AND lga=%s", (lga,)
+    ).fetchall()
+    created = 0
+    for recipient in recipients:
+        key = f"{source_key}:user:{recipient['id']}" if source_key else None
+        c.execute("""INSERT INTO app_notifications
+            (user_id,lga,category,title,message,target_url,priority,created_at,source_key)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (source_key) DO NOTHING""",
+            (recipient["id"], lga, category, title, message, target_url, priority, now(), key))
+        created += 1
+    return created
+
 def current_user():
     uid = session.get("user_id")
     if not uid:
@@ -637,7 +671,18 @@ def inject_user():
                         JOIN clearance_months cm ON cm.id=m.campaign_id WHERE cm.status='Published'""").fetchone()
         except Exception:
             clearance_summary = None
-    return {"current_user": user, "clearance_summary": clearance_summary}
+    notification_unread_count = 0
+    if user:
+        try:
+            with db() as c:
+                notification_unread_count = c.execute(
+                    "SELECT COUNT(*) AS n FROM app_notifications WHERE user_id=%s AND read_at IS NULL",
+                    (user["id"],)
+                ).fetchone()["n"]
+        except Exception:
+            notification_unread_count = 0
+    return {"current_user": user, "clearance_summary": clearance_summary,
+            "notification_unread_count": notification_unread_count}
 
 def login_required(view):
     @wraps(view)
@@ -963,6 +1008,46 @@ def toggle_user(user_id):
         c.commit()
     flash("Account status updated.", "success")
     return redirect(url_for("users"))
+
+@app.route("/notifications")
+@login_required
+def notifications_center():
+    user = current_user()
+    with db() as c:
+        rows = c.execute("""SELECT * FROM app_notifications WHERE user_id=%s
+            ORDER BY CASE WHEN read_at IS NULL THEN 0 ELSE 1 END, id DESC LIMIT 200""",
+            (user["id"],)).fetchall()
+        unread = c.execute("SELECT COUNT(*) AS n FROM app_notifications WHERE user_id=%s AND read_at IS NULL",
+            (user["id"],)).fetchone()["n"]
+    return render_template("notifications.html", rows=rows, unread=unread)
+
+@app.route("/notifications/<int:notification_id>/open", methods=["POST"])
+@login_required
+def notification_open(notification_id):
+    user = current_user()
+    with db() as c:
+        item = c.execute("SELECT * FROM app_notifications WHERE id=%s AND user_id=%s",
+            (notification_id, user["id"])).fetchone()
+        if not item:
+            return "Notification not found", 404
+        c.execute("UPDATE app_notifications SET read_at=COALESCE(read_at,%s) WHERE id=%s AND user_id=%s",
+            (now(), notification_id, user["id"]))
+        c.commit()
+    target = item["target_url"] or url_for("notifications_center")
+    if not target.startswith("/") or target.startswith("//"):
+        target = url_for("notifications_center")
+    return redirect(target)
+
+@app.route("/notifications/mark-all-read", methods=["POST"])
+@login_required
+def notifications_mark_all_read():
+    user = current_user()
+    with db() as c:
+        c.execute("UPDATE app_notifications SET read_at=COALESCE(read_at,%s) WHERE user_id=%s",
+            (now(), user["id"]))
+        c.commit()
+    flash("All notifications marked as read.", "success")
+    return redirect(url_for("notifications_center"))
 
 @app.route("/")
 @login_required
@@ -1343,6 +1428,13 @@ def health_ppa_import_reviews():
                     skipped += 1
                     error_logs.append(f"Row {idx} ({state_code}): No active flag found matching State Code.")
 
+            if updated:
+                affected = c.execute("""SELECT DISTINCT lga FROM health_ppa_compliance_reviews
+                    WHERE reviewed_by=%s AND reviewed_at=%s AND lga=ANY(%s)""", (u["full_name"], t, LGAS)).fetchall()
+                for item in affected:
+                    create_lgi_notification(c, item["lga"], "Health/PPA", "Health/PPA compilation updated",
+                        f"The Zonal Office has uploaded or updated the Health/PPA compliance compilation for {item['lga']}. Review the flagged records and provide explanations where required.",
+                        url_for("health_ppa_dashboard"), "High", f"health-ppa-import:{u['id']}:{item['lga']}:{t}")
             c.commit()
 
         flash(f"Batch import completed: {updated} review(s) updated, {skipped} skipped.", "success" if updated > 0 else "error")
@@ -2826,7 +2918,11 @@ def inspection_review_decision(submission_id):
         else:
             c.execute("UPDATE inspection_report_submissions SET status='Shared',review_comment=%s,reviewed_by_id=%s,reviewed_by_name=%s,reviewed_at=%s,shared_by_id=%s,shared_by_name=%s,shared_at=%s WHERE id=%s", (comment or None, user["id"], user["full_name"], t, user["id"], user["full_name"], t, submission_id))
             _inspection_report_audit(c, submission_id, "Shared with LGI", user, f"Shared with {row['lga']} LGI. Corrective action remains pending until updated by the LGI.")
-            flash(f"Report shared with the {row['lga']} LGI. Corrective action is not marked complete.", "success")
+            create_lgi_notification(c, row["lga"], "Inspection", "Inspection report requires your attention",
+                f"{row['report_id']} — {row['subject']}. Review the findings and record the required corrective action.",
+                url_for("inspection_report_lgi_detail", submission_id=submission_id), "High",
+                f"inspection-report:{submission_id}:shared")
+            flash(f"Report shared with the {row['lga']} LGI. Corrective action remains pending until updated by the LGI.", "success")
         c.commit()
     return redirect(url_for("inspection_review_detail", submission_id=submission_id))
 
@@ -2916,7 +3012,16 @@ def reposting_reports():
         if request.method == "POST" and request.form.get("action") == "publish":
             ids = request.form.getlist("reposting_id")
             if ids:
-                c.execute("UPDATE reposting_movements SET published=1,published_at=%s WHERE id=ANY(%s)", (now(), ids)); c.commit(); flash(f"{len(ids)} reposting record(s) shared with affected LGIs.", "success")
+                selected = c.execute("SELECT * FROM reposting_movements WHERE id=ANY(%s)", (ids,)).fetchall()
+                published_at = now()
+                c.execute("UPDATE reposting_movements SET published=1,published_at=%s WHERE id=ANY(%s)", (published_at, ids))
+                for movement in selected:
+                    for affected_lga, direction in ((movement["from_lga"], "Reposted Out"), (movement["to_lga"], "Reposted In")):
+                        create_lgi_notification(c, affected_lga, "Reposting", "Reposting update requires your attention",
+                            f"{movement['corps_member_name']} ({movement['state_code']}) — {direction}. Please review this movement.",
+                            url_for("dashboard") + "#reposting-updates", "High",
+                            f"reposting:{movement['id']}:{affected_lga}")
+                c.commit(); flash(f"{len(selected)} reposting record(s) shared with affected LGIs.", "success")
             else: flash("Select at least one reposting record to share.", "error")
             return redirect(url_for("reposting_reports"))
         rows = c.execute("SELECT * FROM reposting_movements ORDER BY id DESC LIMIT 200").fetchall()
@@ -3353,6 +3458,10 @@ def monthly_clearance_publish(campaign_id):
                     c.execute("""INSERT INTO clearance_notifications(campaign_id,lga,user_id,notification_type,message,created_at,reminder_key)
                       VALUES(%s,%s,%s,'Published',%s,%s,'published') ON CONFLICT DO NOTHING""",
                       (campaign_id, lga, lgi["id"], msg, published))
+                create_lgi_notification(c, lga, "Monthly Clearance", "Monthly clearance update requires your attention",
+                    f"{campaign['title']} has been published with {n} case(s) for {lga}. Review and respond within 7 days.",
+                    url_for("monthly_clearance_detail", campaign_id=campaign_id), "Urgent",
+                    f"clearance-campaign:{campaign_id}:{lga}:published")
                       
                 if not lgis:
                     c.execute("""INSERT INTO clearance_notifications(campaign_id,lga,notification_type,message,created_at,reminder_key)
